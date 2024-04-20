@@ -9,7 +9,7 @@
 	"LogFileName": "RemoveEmailAttachment.log",
 	"LogFilePath": "current",
 	"LogLevelFile": "Debug",
-	"LogLevelScreen": "Debug",
+	"LogLevelScreen": "Info",
 	"TurnAroundInterval": 0,
 	"TurnAroundMagnitude": "s",
 	"MaxBytes": 5242880,

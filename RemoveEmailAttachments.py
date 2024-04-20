@@ -7,7 +7,7 @@ from inspect import getsourcefile
 from pathlib import Path
 import platform
 
-def SaveAttachment(pFilePath, pAtt, pDate):
+def SaveAttachment(pFilePath, pAtt, pDate, pNotify):
 
 	Success = False
 	try:
@@ -21,7 +21,10 @@ def SaveAttachment(pFilePath, pAtt, pDate):
 
 	else:
 		Success = True
-		logger.info('SaveAttachment: %s written to %s' % (pAtt.filename, pFilePath))
+		if pNotify:
+			logger.info('SaveAttachment: %s written to %s' % (pAtt.filename, pFilePath))
+		else:
+			logger.debug('SaveAttachment: %s written to %s' % (pAtt.filename, pFilePath))
 		
 	return Success
 	
@@ -49,15 +52,33 @@ def StripMessage(pMsg, pMailbox, pFolder, pString):
 	return
 
 	
-def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pIteratie = 0, pSuccess = True):
+def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pIteratie = 0, pSuccess = True):
+
+	sender_name, sender_email = email.utils.parseaddr(pMsg.from_)
 
 	logger.debug('Check : Iteratie %d' % pIteratie)
 	if not os.path.isfile(pFile):
 		# file does not exist, save it
 		logger.debug('Saving file %s' % pFile)
 		
-		if SaveAttachment(pFile, pAtt, pMsg.date):
+		if SaveAttachment(pFile, pAtt, pMsg.date, True):
 			pStr += '<<Attachment %s is saved as %s>>\r\n' % (pAtt.filename, pFile)
+			try:
+				with open('.\Remove.csv', 'a') as f:
+					FirstLine = True
+					for recipient in pMsg.to:
+						recipient_name, recipient_email = email.utils.parseaddr(recipient)
+						if FirstLine:
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename, pFile, str(pAtt.size / 1e3),''))		
+							FirstLine = False
+						else:
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '', '', ''))		
+					f.close()
+			
+			except Exception as Ex:
+				logger.exception ('Exception during logging the saved file, exception: {}'.format(Ex))
+				pSuccess = False
+				
 		else:
 			pSuccess = False 
 
@@ -91,10 +112,26 @@ def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pIteratie = 0, pSuccess 
 			pFile = os.path.join(HeadTail[0], FileName)
 			logger.debug('Check : Iteratie %d: Filename changed to %s, check again' % (pIteratie, pFile))
 			logger.debug('')
-			pStr, pSuccess = Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pIteratie, pSuccess)
+			pStr, pSuccess = Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pIteratie, pSuccess)
 		
 		else:
+			logger.info('%s is not saved, because it already existed' % pAtt.filename)
 			pStr += '<<Attachment %s is not saved, because it already existed>>\r\n' % pAtt.filename
+			try:
+				with open('.\Remove.csv', 'a') as f:
+					FirstLine = True
+					for recipient in pMsg.to:
+						recipient_name, recipient_email = email.utils.parseaddr(recipient)
+						if FirstLine:
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename, '' , str(pAtt.size / 1e3),'Already existed'))		
+							FirstLine = False
+						else:
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '','', ''))		
+					f.close()
+			
+			except Exception as Ex:
+				logger.exception ('Exception during logging the saved file, exception: {}'.format(Ex))
+				pSuccess = False
 			
 	return pStr, pSuccess
 
@@ -389,7 +426,7 @@ try:
 							TryToFetch      = True
 							AttachmentFound = False
 
-							logger.info('UID = ' + msg.uid + ', Subject = ' + msg.subject + ', Date = ' + str(msg.date) + ', Size =  {:.2f} MB'.format(msg.size_rfc822 / 1e6))
+							logger.debug('UID = ' + msg.uid + ', Subject = ' + msg.subject + ', Date = ' + str(msg.date) + ', Size =  {:.2f} MB'.format(msg.size_rfc822 / 1e6))
 
 							Str = "<<This message contained followed attachments that have been stripped out:>>\r\n"
 							AttachmentNr = 0
@@ -398,9 +435,8 @@ try:
 								AttachmentNr += 1
 								if att.filename != '':
 									AttachmentFound = True
-									# print ('type of att = ', type(att))
 									Str += "<<Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + msg.date.strftime("%d-%m-%Y %H:%M:%S") + ">>\r\n"
-									logger.info('MessageID %s, AttachmentNr %d, Filename = %s' % (msg.uid, AttachmentNr, att.filename))
+									logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (msg.uid, AttachmentNr, att.filename))
 									Attempts = 0
 									
 									if CreatePath(os.path.join('.', foldername)):
@@ -412,9 +448,9 @@ try:
 									
 									# To be able to compare later, save it with a temporary name first
 									TempFile = os.path.join('.', 'temp.txt')
-									SaveAttachment(TempFile, att, msg.date)
+									SaveAttachment(TempFile, att, msg.date, False)
 									
-									Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str)
+									Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str, foldername)
 									
 									try: 
 										logger.debug('Deleting %s' % TempFile)
