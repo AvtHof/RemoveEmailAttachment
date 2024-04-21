@@ -189,8 +189,8 @@ try:
 	conf = json.load(ConfigFile)
 	ConfigFile.close()
 
-except:
-	print ('\n\nError loading configuration ' + AbsConfigFile + '\n\n\n')
+except Exception as ex:
+	print ('\n\nError loading configuration ' + AbsConfigFile + '\nException: \n\n'.format(ex))
 	time.sleep(10) # time to see the message
 	raise
 	
@@ -391,9 +391,10 @@ try:
 		# Read other parameters from config-file    #
 		#############################################
 		
-		mailserver = conf["Mailserver"] 
-		user       = conf["E-mailAddress"]
-		password   = conf["Password"]
+		mailserver   = conf["Mailserver"] 
+		user         = conf["E-mailAddress"]
+		password     = conf["Password"]
+		SaveLocation = conf["SaveLocation"]
 
 		#############################################
 		# Do something                              #
@@ -439,11 +440,12 @@ try:
 									logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (msg.uid, AttachmentNr, att.filename))
 									Attempts = 0
 									
-									if CreatePath(os.path.join('.', foldername)):
-										FilePathAttachment = os.path.join('.', foldername, att.filename)
+									FilePathAttachment = os.path.join(SaveLocation, foldername, att.filename)
+									
+									if CreatePath(os.path.join(SaveLocation, foldername)):
 										logger.debug('Storing attachments to %s' % FilePathAttachment)
 									else: 
-										logger.warning('Error creating path to %s, storing attachments to %s' % (foldername, FilePathAttachment))
+										logger.warning('Error creating path to %s, storing attachments to current folder' % FilePathAttachment)
 										FilePathAttachment = os.path.join('.', att.filename)
 									
 									# To be able to compare later, save it with a temporary name first

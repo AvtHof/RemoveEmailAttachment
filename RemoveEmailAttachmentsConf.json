@@ -21,5 +21,6 @@
 	"DB-timeout": 20,
 	"E-mailAddress": "zomerplein14@gmail.com",
 	"Password": "ayvrprpnwdavmrvq",
-	"Mailserver": "imap.gmail.com"
+	"Mailserver": "imap.gmail.com",
+	"SaveLocation": "C:\\Users/andre.van.t.hof/Dropbox/mappen/raspberry pi/Projecten"
 }
