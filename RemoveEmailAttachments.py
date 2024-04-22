@@ -52,7 +52,7 @@ def StripMessage(pMsg, pMailbox, pFolder, pString):
 	return
 
 	
-def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pIteratie = 0, pSuccess = True):
+def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog, pIteratie = 0, pSuccess = True):
 
 	sender_name, sender_email = email.utils.parseaddr(pMsg.from_)
 
@@ -64,7 +64,7 @@ def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pIteratie =
 		if SaveAttachment(pFile, pAtt, pMsg.date, True):
 			pStr += '<<Attachment %s is saved as %s>>\r\n' % (pAtt.filename, pFile)
 			try:
-				with open('.\Remove.csv', 'a') as f:
+				with open(pRemoveLog, 'a') as f:
 					FirstLine = True
 					for recipient in pMsg.to:
 						recipient_name, recipient_email = email.utils.parseaddr(recipient)
@@ -112,7 +112,7 @@ def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pIteratie =
 			pFile = os.path.join(HeadTail[0], FileName)
 			logger.debug('Check : Iteratie %d: Filename changed to %s, check again' % (pIteratie, pFile))
 			logger.debug('')
-			pStr, pSuccess = Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pIteratie, pSuccess)
+			pStr, pSuccess = Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog, pIteratie, pSuccess)
 		
 		else:
 			logger.info('%s is not saved, because it already existed' % pAtt.filename)
@@ -395,6 +395,7 @@ try:
 		user         = conf["E-mailAddress"]
 		password     = conf["Password"]
 		SaveLocation = conf["SaveLocation"]
+		RemoveLog    = conf["RemoveLog"]
 
 		#############################################
 		# Do something                              #
@@ -452,7 +453,7 @@ try:
 									TempFile = os.path.join('.', 'temp.txt')
 									SaveAttachment(TempFile, att, msg.date, False)
 									
-									Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str, foldername)
+									Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str, foldername, RemoveLog)
 									
 									try: 
 										logger.debug('Deleting %s' % TempFile)
