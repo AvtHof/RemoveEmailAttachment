@@ -66,13 +66,19 @@ def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog,
 			try:
 				with open(pRemoveLog, 'a') as f:
 					FirstLine = True
+					logger.debug ('Msg.UID = %s' % pMsg.uid)
+					logger.debug ('FirstLine = True')
 					for recipient in pMsg.to:
 						recipient_name, recipient_email = email.utils.parseaddr(recipient)
+						logger.debug('Handling mail from %s' % recipient_email)
 						if FirstLine:
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename, pFile, str(pAtt.size / 1e3),''))		
+							logger.debug ('Msg.UID = %s, first line' % pMsg.uid)
+							logger.debug ('FirstLine = False')
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename.replace('\r\n',''), pFile.replace('\r\n',''), str(pAtt.size / 1e3),''))		
 							FirstLine = False
 						else:
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '', '', ''))		
+							logger.debug ('Msg.UID = %s, not first line' % pMsg.uid)
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '', '', ''))		
 					f.close()
 			
 			except Exception as Ex:
@@ -118,15 +124,22 @@ def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog,
 			logger.info('%s is not saved, because it already existed' % pAtt.filename)
 			pStr += '<<Attachment %s is not saved, because it already existed>>\r\n' % pAtt.filename
 			try:
-				with open('.\Remove.csv', 'a') as f:
+				with open(pRemoveLog, 'a') as f:
 					FirstLine = True
+					logger.debug ('Msg.UID = %s' % pMsg.uid)
+					logger.debug ('FirstLine = True')
+
 					for recipient in pMsg.to:
 						recipient_name, recipient_email = email.utils.parseaddr(recipient)
+						logger.debug('Handling mail from %s' % recipient_email)
 						if FirstLine:
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename, '' , str(pAtt.size / 1e3),'Already existed'))		
+							logger.debug ('Msg.UID = %s, first line' % pMsg.uid)
+							logger.debug ('FirstLine = False')
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename.replace('\r\n',''), '' , str(pAtt.size / 1e3),'Already existed'))		
 							FirstLine = False
 						else:
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '','', ''))		
+							logger.debug ('Msg.UID = %s, not first line' % pMsg.uid)
+							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '', '', 'Already existed'))		
 					f.close()
 			
 			except Exception as Ex:

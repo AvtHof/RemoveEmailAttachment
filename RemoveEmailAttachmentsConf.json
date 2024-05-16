@@ -22,6 +22,6 @@
 	"E-mailAddress": "zomerplein14@gmail.com",
 	"Password": "ayvrprpnwdavmrvq",
 	"Mailserver": "imap.gmail.com",
-	"SaveLocation": "Z:\\Attachments",
-	"RemoveLog": "Z:\\RemoveLog.csv"
+	"SaveLocation": "C:\\Users\\andre.van.t.hof\\Dropbox\\mappen\\raspberry pi\\Projecten\\RemoveEmailAttachment",
+	"RemoveLog": "C:\\Users\\andre.van.t.hof\\Dropbox\\mappen\\raspberry pi\\Projecten\\RemoveEmailAttachment\\RemoveLog.csv"
 }
