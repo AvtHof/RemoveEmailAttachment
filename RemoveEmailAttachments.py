@@ -6,6 +6,49 @@ import json
 from inspect import getsourcefile
 from pathlib import Path
 import platform
+import imaplib
+from email import message_from_bytes #, utils as email_utils
+from imap_tools.message import MailMessage
+# import imapclient
+
+
+def get_thread_id(uid, imap_conn):
+	"""Geef de X-GM-THRID terug van een bericht met een gegeven UID (bytes of str)"""
+	if isinstance(uid, str):
+		uid = uid.encode()
+	typ, data = imap_conn.uid('fetch', uid, '(X-GM-THRID)')
+	if typ != 'OK':
+		logger.warning(f'Could not fetch thread id for UID {uid}')
+		return None
+	for line in data:
+		if isinstance(line, tuple):
+			parts = line[1].decode().split()
+			for i, p in enumerate(parts):
+				if p == 'X-GM-THRID':
+					return parts[i + 1]
+	return None
+
+
+def get_messages_by_thread_id(thread_id, imap_conn):
+	"""Haalt alle berichten op die tot een Gmail thread behoren"""
+	typ, data = imap_conn.uid('search', None, f'X-GM-THRID {thread_id}')
+	if typ != 'OK':
+		logger.warning(f'Could not search messages for thread ID {thread_id}')
+		return []
+
+	uids = data[0].split()
+	messages = []
+
+	for uid in uids:
+		typ, msg_data = imap_conn.uid('fetch', uid, '(RFC822)')
+		if typ != 'OK':
+			continue
+		raw_msg = msg_data[0][1]
+		msg = message_from_bytes(raw_msg)
+		messages.append((uid.decode(), msg))
+
+	return messages
+
 
 def SaveAttachment(pFilePath, pAtt, pDate, pNotify):
 
@@ -332,7 +375,7 @@ try:
 	logger.debug('Importing non-standard modules')
 	import email
 	import imap_tools
-	import filecmp	
+	import filecmp
 	
 except: 
 	logger.exception ('Error during import of non standard module')
@@ -418,14 +461,21 @@ try:
 			logger.debug('Getting folderlist')
 			folder_list = mailbox.folder.list()
 
-			for f in mailbox.folder.list():
+			for f in folder_list:
 				foldername = str(f).split('FolderInfo(name=')[1].split(',')[0]
 				foldername = foldername.replace("'", "")
-				# logger.debug('Foldername = %s' % foldername)
+				logger.debug('Foldername = %s' % foldername)
 				if foldername.find('[Gmail]') == -1 and foldername != 'INBOX':
 					mailbox.folder.set(foldername)
 					logger.debug ('Fetch messages from folder %s' % foldername)
-					
+
+					# Open raw IMAP-verbinding voor toegang tot X-GM-THRID
+					imap_conn = imaplib.IMAP4_SSL(mailserver)
+					imap_conn.login(user, password)
+					# imap_utf7 = imapclient.imap_utf7.encode(foldername)
+					# imap_conn.select(f'"{imap_utf7}"')
+					imap_conn.select(f'"{foldername}"')
+
 					TryToFetch = True
 					FetchNr = 0
 
@@ -433,59 +483,156 @@ try:
 						TryToFetch = False
 						FetchNr += 1
 						logger.debug('FetchNr = %d' % FetchNr)
-						
-						# Due to possible errors at server side, the number of messages within the fetch is limited to 1. 
-						# All messages are read through the while construction though
-						msgs = mailbox.fetch(imap_tools.A(seen = False), limit=1) 
+
+						msgs = mailbox.fetch(imap_tools.A(seen=False), limit=1)
 						for msg in msgs:
-							TryToFetch      = True
-							AttachmentFound = False
+							TryToFetch = True
+							logger.debug(f'Processing message UID {msg.uid} from thread')
 
-							logger.debug('UID = ' + msg.uid + ', Subject = ' + msg.subject + ', Date = ' + str(msg.date) + ', Size =  {:.2f} MB'.format(msg.size_rfc822 / 1e6))
+							try:
+								thread_id = get_thread_id(msg.uid, imap_conn)
+							except Exception as ex:
+								logger.warning(f'Unable to get thread ID for UID {msg.uid}: {ex}')
+								continue
 
-							Str = "<<This message contained followed attachments that have been stripped out:>>\r\n"
-							AttachmentNr = 0
-							for att in msg.attachments:
-			
-								AttachmentNr += 1
-								if att.filename != '':
-									AttachmentFound = True
-									Str += "<<Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + msg.date.strftime("%d-%m-%Y %H:%M:%S") + ">>\r\n"
-									logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (msg.uid, AttachmentNr, att.filename))
-									Attempts = 0
-									
-									FilePathAttachment = os.path.join(SaveLocation, foldername, att.filename)
-									
-									if CreatePath(os.path.join(SaveLocation, foldername)):
-										logger.debug('Storing attachments to %s' % FilePathAttachment)
-									else: 
-										logger.warning('Error creating path to %s, storing attachments to current folder' % FilePathAttachment)
-										FilePathAttachment = os.path.join('.', att.filename)
-									
-									# To be able to compare later, save it with a temporary name first
-									TempFile = os.path.join('.', 'temp.txt')
-									SaveAttachment(TempFile, att, msg.date, False)
-									
-									Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str, foldername, RemoveLog)
-									
-									try: 
-										logger.debug('Deleting %s' % TempFile)
-										os.remove(TempFile)
-										
-									except FileNotFoundError:
-										logger.exception ('Trying to delete %s, but file was not found')
-										
+							if not thread_id:
+								logger.debug(f'No thread ID found for UID {msg.uid}, processing only this message')
+								msgs_to_process = [msg]
+							else:
+								logger.debug(f'Fetching all messages for thread ID {thread_id}')
+								thread_msgs_raw = get_messages_by_thread_id(thread_id, imap_conn)
+								msgs_to_process = []
+
+								for uid_str, raw_msg in thread_msgs_raw:
+									try:
+										msg_obj = MailMessage.from_email_message(raw_msg)
+										msgs_to_process.append(msg_obj)
 									except Exception as ex:
-										logger.exception('Unhandled exception occurred while deleting temporary file, Caught exception {}'.format(ex))
+										logger.warning(f'Error converting raw email to MailMessage for UID {uid_str}: {ex}')
+
+							for thread_msg in msgs_to_process:
+								AttachmentFound = False
+								logger.debug('UID = ' + thread_msg.uid + ', Subject = ' + thread_msg.subject + ', Date = ' + str(thread_msg.date) + ', Size =  {:.2f} MB'.format(thread_msg.size_rfc822 / 1e6))
+
+								Str = "<<This message contained followed attachments that have been stripped out:>>\r\n"
+								AttachmentNr = 0
+								for att in thread_msg.attachments:
+
+									AttachmentNr += 1
+									if att.filename != '':
+										AttachmentFound = True
+										Str += "<<Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + thread_msg.date.strftime("%d-%m-%Y %H:%M:%S") + ">>\r\n"
+										logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (thread_msg.uid, AttachmentNr, att.filename))
+
+										FilePathAttachment = os.path.join(SaveLocation, foldername, att.filename)
+
+										if CreatePath(os.path.join(SaveLocation, foldername)):
+											logger.debug('Storing attachments to %s' % FilePathAttachment)
+										else: 
+											logger.warning('Error creating path to %s, storing attachments to current folder' % FilePathAttachment)
+											FilePathAttachment = os.path.join('.', att.filename)
+
+										TempFile = os.path.join('.', 'temp.txt')
+										SaveAttachment(TempFile, att, thread_msg.date, False)
+
+										Str, AttachmentFound = Check(FilePathAttachment, TempFile, thread_msg, mailbox, att, Str, foldername, RemoveLog)
+
+										try: 
+											logger.debug('Deleting %s' % TempFile)
+											os.remove(TempFile)
+										except FileNotFoundError:
+											logger.exception ('Trying to delete %s, but file was not found')
+										except Exception as ex:
+											logger.exception('Unhandled exception occurred while deleting temporary file, Caught exception {}'.format(ex))
+										else:
+											logger.debug('%s successfully deleted' % TempFile)
+
+								if AttachmentFound:
+									StripMessage(thread_msg, mailbox, foldername, Str)
+								else:
+									logger.debug('No attachment found in message with UID %s, or failed to save attachment. Leaving message as it was' % thread_msg.uid)
+
+					imap_conn.logout()
+
+
+
+
+		# #############################################
+		# # Do something                              #
+		# #############################################
+
+		# with imap_tools.MailBox(mailserver).login(user, password) as mailbox:
+			# logger.debug('Getting folderlist')
+			# folder_list = mailbox.folder.list()
+
+			# for f in mailbox.folder.list():
+				# foldername = str(f).split('FolderInfo(name=')[1].split(',')[0]
+				# foldername = foldername.replace("'", "")
+				# logger.debug('Foldername = %s' % foldername)
+				# if foldername.find('[Gmail]') == -1 and foldername != 'INBOX':
+					# mailbox.folder.set(foldername)
+					# logger.debug ('Fetch messages from folder %s' % foldername)
+					
+					# TryToFetch = True
+					# FetchNr = 0
+
+					# while TryToFetch:
+						# TryToFetch = False
+						# FetchNr += 1
+						# logger.debug('FetchNr = %d' % FetchNr)
+						
+						# # Due to possible errors at server side, the number of messages within the fetch is limited to 1. 
+						# # All messages are read through the while construction though
+						# msgs = mailbox.fetch(imap_tools.A(seen = False), limit=1) 
+						# for msg in msgs:
+							# TryToFetch      = True
+							# AttachmentFound = False
+
+							# logger.debug('UID = ' + msg.uid + ', Subject = ' + msg.subject + ', Date = ' + str(msg.date) + ', Size =  {:.2f} MB'.format(msg.size_rfc822 / 1e6))
+
+							# Str = "<<This message contained followed attachments that have been stripped out:>>\r\n"
+							# AttachmentNr = 0
+							# for att in msg.attachments:
+			
+								# AttachmentNr += 1
+								# if att.filename != '':
+									# AttachmentFound = True
+									# Str += "<<Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + msg.date.strftime("%d-%m-%Y %H:%M:%S") + ">>\r\n"
+									# logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (msg.uid, AttachmentNr, att.filename))
+									# Attempts = 0
+									
+									# FilePathAttachment = os.path.join(SaveLocation, foldername, att.filename)
+									
+									# if CreatePath(os.path.join(SaveLocation, foldername)):
+										# logger.debug('Storing attachments to %s' % FilePathAttachment)
+									# else: 
+										# logger.warning('Error creating path to %s, storing attachments to current folder' % FilePathAttachment)
+										# FilePathAttachment = os.path.join('.', att.filename)
+									
+									# # To be able to compare later, save it with a temporary name first
+									# TempFile = os.path.join('.', 'temp.txt')
+									# SaveAttachment(TempFile, att, msg.date, False)
+									
+									# Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str, foldername, RemoveLog)
+									
+									# try: 
+										# logger.debug('Deleting %s' % TempFile)
+										# os.remove(TempFile)
 										
-									else:
-										logger.debug('%s successfully deleted' % TempFile)
+									# except FileNotFoundError:
+										# logger.exception ('Trying to delete %s, but file was not found')
+										
+									# except Exception as ex:
+										# logger.exception('Unhandled exception occurred while deleting temporary file, Caught exception {}'.format(ex))
+										
+									# else:
+										# logger.debug('%s successfully deleted' % TempFile)
 
 							
-							if AttachmentFound:
-								StripMessage(msg, mailbox, foldername, Str)
-							else:
-								logger.debug('No attachment found in message with UID %s, or failed to save attachment. Leaving message as it was' % msg.uid)
+							# if AttachmentFound:
+								# StripMessage(msg, mailbox, foldername, Str)
+							# else:
+								# logger.debug('No attachment found in message with UID %s, or failed to save attachment. Leaving message as it was' % msg.uid)
 
 
 

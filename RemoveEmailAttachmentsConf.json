@@ -7,7 +7,7 @@
 	"StartupMail": "False",
 	"AutoReboot": 0,
 	"LogFileName": "RemoveEmailAttachment.log",
-	"LogFilePath": "current",
+	"LogFilePath": "Z:\\",
 	"LogLevelFile": "Debug",
 	"LogLevelScreen": "Info",
 	"TurnAroundInterval": 0,
@@ -22,6 +22,6 @@
 	"E-mailAddress": "zomerplein14@gmail.com",
 	"Password": "ayvrprpnwdavmrvq",
 	"Mailserver": "imap.gmail.com",
-	"SaveLocation": "C:\\Users\\andre.van.t.hof\\Dropbox\\mappen\\raspberry pi\\Projecten\\RemoveEmailAttachment",
-	"RemoveLog": "C:\\Users\\andre.van.t.hof\\Dropbox\\mappen\\raspberry pi\\Projecten\\RemoveEmailAttachment\\RemoveLog.csv"
+	"SaveLocation": "Z:\\",
+	"RemoveLog": "Z:\\RemoveLog.csv"
 }
