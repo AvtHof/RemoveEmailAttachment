@@ -7,45 +7,184 @@ from inspect import getsourcefile
 from pathlib import Path
 import platform
 import imaplib
-from email import message_from_bytes #, utils as email_utils
-from imap_tools.message import MailMessage
-# import imapclient
+from email import message_from_bytes, utils # as email_utils
+from email.parser import BytesParser
+from email.message import EmailMessage, Message
+# from imap_tools.message import MailMessage
+import re
+from dataclasses import dataclass
+from typing import List
+from email.utils import parsedate_to_datetime, getaddresses, formataddr
+from email import policy
+import html
+import html as _html
+
+import filecmp
+
+@dataclass
+class SimpleAttachment:
+	filename: str
+	payload: bytes
+	size: int
+
+@dataclass
+class SimpleMailMessage:
+	uid: str
+	subject: str
+	date: datetime
+	from_: str
+	to: str
+	text: str
+	attachments: list[SimpleAttachment]
+	size_rfc822: int  # zodat je je logregel kunt behouden
+	raw_bytes: bytes
+
+
+def to_mailmessage(uid: str, msg: Message, raw_bytes: bytes) -> SimpleMailMessage:
+	subject = msg.get("Subject", "") or ""
+	date = parsedate_to_datetime(msg.get("Date")) if msg.get("Date") else None
+	from_ = msg.get("From", "") or ""
+
+	# 'To' als lijst van ontvangers
+	to_list: List[str] = []
+	for hdr in msg.get_all("To", []):
+		for name, addr in getaddresses([hdr]):
+			to_list.append(formataddr((name, addr)) if addr else name)
+
+	text = ""
+	attachments: List[SimpleAttachment] = []
+	size_rfc822 = len(raw_bytes) if raw_bytes else 0
+
+	if msg.is_multipart():
+		for part in msg.walk():
+			cdisp = str(part.get_content_disposition() or "")
+			ctype = part.get_content_type()
+
+			if cdisp == "attachment":
+				data = part.get_payload(decode=True) or b""
+				attachments.append(SimpleAttachment(
+					filename=part.get_filename() or "",
+					payload=data,
+					size=len(data),
+				))
+			elif ctype == "text/plain" and not cdisp:
+				try:
+					text += part.get_content()
+				except Exception:
+					text += (part.get_payload(decode=True) or b"").decode(errors="replace")
+	else:
+		if msg.get_content_type() == "text/plain":
+			try:
+				text = msg.get_content()
+			except Exception:
+				text = (msg.get_payload(decode=True) or b"").decode(errors="replace")
+
+	return SimpleMailMessage(
+		uid=uid,
+		subject=subject,
+		date=date,
+		from_=from_,
+		to=to_list,
+		text=text,
+		attachments=attachments,
+		size_rfc822=size_rfc822,
+		raw_bytes=raw_bytes,
+	)
 
 
 def get_thread_id(uid, imap_conn):
-	"""Geef de X-GM-THRID terug van een bericht met een gegeven UID (bytes of str)"""
-	if isinstance(uid, str):
-		uid = uid.encode()
-	typ, data = imap_conn.uid('fetch', uid, '(X-GM-THRID)')
-	if typ != 'OK':
-		logger.warning(f'Could not fetch thread id for UID {uid}')
+	"""Geef de X-GM-THRID terug van een bericht met een gegeven UID (str)."""
+	if not isinstance(uid, str):
+		uid = str(uid)
+
+	try:
+		typ, data = imap_conn.uid('fetch', uid, '(X-GM-THRID UID)')
+	except Exception as ex:
+		logger.exception(f'UID FETCH for thread id failed for UID {uid}: {ex}')
 		return None
-	for line in data:
-		if isinstance(line, tuple):
-			parts = line[1].decode().split()
-			for i, p in enumerate(parts):
-				if p == 'X-GM-THRID':
-					return parts[i + 1]
+
+	if typ != 'OK' or not data:
+		logger.warning(f'Could not fetch thread id for UID {uid}: typ={typ}, data={data!r}')
+		return None
+
+	# data kan bestaan uit bytes of tuples; beide varianten afvangen.
+	for item in data:
+		text = None
+		if isinstance(item, (bytes, bytearray)):
+			# vb: b'628 (X-GM-THRID 1714512621908301111 UID 628)'
+			text = item.decode('utf-8', 'ignore')
+		elif isinstance(item, tuple):
+			# Bij tuple: het eerste element bevat doorgaans de fetch-regel
+			# Combineer eventuele byte-onderdelen defensief.
+			try:
+				parts = []
+				for el in item:
+					if isinstance(el, (bytes, bytearray)):
+						parts.append(el)
+				if parts:
+					text = b' '.join(parts).decode('utf-8', 'ignore')
+			except Exception:
+				text = None
+
+		if not text:
+			continue
+
+		m = re.search(r'X-GM-THRID\s+(\d+)', text)
+		if m:
+			return m.group(1)
+
+	logger.debug(f'No X-GM-THRID found in fetch response for UID {uid}: {data!r}')
 	return None
 
 
 def get_messages_by_thread_id(thread_id, imap_conn):
-	"""Haalt alle berichten op die tot een Gmail thread behoren"""
-	typ, data = imap_conn.uid('search', None, f'X-GM-THRID {thread_id}')
-	if typ != 'OK':
-		logger.warning(f'Could not search messages for thread ID {thread_id}')
+	try:
+		typ, data = imap_conn.uid('search', None, f'X-GM-THRID {thread_id}')
+	except Exception as ex:
+		logger.exception(f'UID SEARCH failed for thread {thread_id}: {ex}')
 		return []
 
-	uids = data[0].split()
-	messages = []
+	if typ != 'OK' or not data or not data[0]:
+		logger.debug(f'No messages found for thread {thread_id}. typ={typ}, data={data!r}')
+		return []
 
-	for uid in uids:
-		typ, msg_data = imap_conn.uid('fetch', uid, '(RFC822)')
-		if typ != 'OK':
+	try:
+		uid_list = data[0].decode().split()
+	except Exception:
+		uid_list = []
+		if isinstance(data[0], (bytes, bytearray)):
+			uid_list = [u.decode() for u in data[0].split()]
+
+	messages = []
+	for u in uid_list:
+		try:
+			typ, msg_data = imap_conn.uid('fetch', u, '(RFC822)')
+		except Exception as ex:
+			logger.warning(f'Fetch failed for UID {u}: {ex}')
 			continue
-		raw_msg = msg_data[0][1]
-		msg = message_from_bytes(raw_msg)
-		messages.append((uid.decode(), msg))
+
+		if typ != 'OK' or not msg_data:
+			continue
+
+		raw_bytes = None
+		first = msg_data[0]
+
+		# msg_data[0] kan een tuple of bytes zijn
+		if isinstance(first, tuple) and len(first) > 1 and isinstance(first[1], (bytes, bytearray)):
+			raw_bytes = first[1]
+		elif isinstance(first, (bytes, bytearray)):
+			raw_bytes = first
+
+		if not raw_bytes:
+			logger.debug(f'No RFC822 bytes found for UID {u}, msg_data={msg_data!r}')
+			continue
+
+		try:
+			# Heel belangrijk: parse raw_bytes naar een email.message.Message object
+			msg = message_from_bytes(raw_bytes)   # nu echt een email.message.Message
+			messages.append((u, msg, raw_bytes))
+		except Exception as ex:
+			logger.warning(f'Error parsing RFC822 for UID {u}: {ex}')
 
 	return messages
 
@@ -55,7 +194,7 @@ def SaveAttachment(pFilePath, pAtt, pDate, pNotify):
 	Success = False
 	try:
 		with open(pFilePath, 'wb') as f:
-			f.write(pAtt.payload)		
+			f.write(pAtt.payload)
 			f.close()
 		os.utime(pFilePath, (datetime.timestamp(pDate), datetime.timestamp(pDate)))
 	
@@ -70,128 +209,228 @@ def SaveAttachment(pFilePath, pAtt, pDate, pNotify):
 			logger.debug('SaveAttachment: %s written to %s' % (pAtt.filename, pFilePath))
 		
 	return Success
-	
-def StripMessage(pMsg, pMailbox, pFolder, pString):
 
-	logger.debug('Stripping attachments from message with UID %s' % pMsg.uid)
-	pString += "<<Original message is: >>\r\n\r\n"
-	logger.debug('Text added: %s' % pString)
-	logger.debug('StripMessage: copying message')
-	MsgText = pMsg.text
-	new_message = email.message.EmailMessage()
-	new_message["From"]    = pMsg.from_
-	new_message["To"]      = pMsg.to
-	new_message["Cc"]      = pMsg.cc
-	new_message["Bcc"]     = pMsg.bcc
-	new_message["Subject"] = pMsg.subject.replace('\r\n', '')
-	new_message.set_payload(pString + MsgText)
-	new_message.set_charset(email.charset.Charset("utf-8"))
-	encoded_message = str(new_message).encode("utf-8")
-	pMailbox.client.append(pFolder, imap_tools.MailMessageFlags.SEEN, pMsg.date, encoded_message)
-	
-	logger.debug('StripMessage: moving original message')
-	pMailbox.move(pMsg.uid, 'Save')
-	
-	return
 
-	
 def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog, pIteratie = 0, pSuccess = True):
 
-	sender_name, sender_email = email.utils.parseaddr(pMsg.from_)
+	try:
+		sender_name, sender_email = email.utils.parseaddr(pMsg.from_)
+		logger.debug('Check : Iteratie %d' % pIteratie)
 
-	logger.debug('Check : Iteratie %d' % pIteratie)
-	if not os.path.isfile(pFile):
-		# file does not exist, save it
-		logger.debug('Saving file %s' % pFile)
-		
-		if SaveAttachment(pFile, pAtt, pMsg.date, True):
-			pStr += '<<Attachment %s is saved as %s>>\r\n' % (pAtt.filename, pFile)
-			try:
-				with open(pRemoveLog, 'a') as f:
-					FirstLine = True
-					logger.debug ('Msg.UID = %s' % pMsg.uid)
-					logger.debug ('FirstLine = True')
-					for recipient in pMsg.to:
-						recipient_name, recipient_email = email.utils.parseaddr(recipient)
-						logger.debug('Handling mail from %s' % recipient_email)
-						if FirstLine:
-							logger.debug ('Msg.UID = %s, first line' % pMsg.uid)
-							logger.debug ('FirstLine = False')
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename.replace('\r\n',''), pFile.replace('\r\n',''), str(pAtt.size / 1e3),''))		
-							FirstLine = False
-						else:
-							logger.debug ('Msg.UID = %s, not first line' % pMsg.uid)
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '', '', ''))		
-					f.close()
-			
-			except Exception as Ex:
-				logger.exception ('Exception during logging the saved file, exception: {}'.format(Ex))
-				pSuccess = False
-				
-		else:
-			pSuccess = False 
+		# Fallback voor lege bestandsnaam (voorkomt <<>> in de melding)
+		att_name = pAtt.filename or "<unnamed attachment>"
 
-		logger.debug('pSuccess = %s' % str(pSuccess))
-	
-	else:
-		# A file with the same name already exists
-		# Check whether it is the same file or not. If not, save it with a different name
-		filecmp.clear_cache()
-		logger.debug ('Check : Iteratie %d: Comparing pTempFile = %s and pFile = %s' % (pIteratie, pTempFile, pFile))
-		logger.debug ('Check : Iteratie %d: Files are equal = %s' % (pIteratie, str(filecmp.cmp(pTempFile, pFile, shallow=False))))
-		if not filecmp.cmp(pTempFile, pFile, shallow=False):
-		
-			# save the path
-			HeadTail = os.path.split(pFile)
-			logger.debug('Head = %s' % HeadTail[0])
-			logger.debug('Tail = %s' % HeadTail[1])
-			
-			# different file with the same name already exists, so change the name of the file to store
-			pIteratie += 1
-			# only split if an file extension is present
-			if att.filename.find('.') != -1:
-				FileName  = att.filename.split('.')[0]
-				Extension = att.filename.split('.')[1]
-				FileName = FileName + '_' + str(pIteratie) + '.' + Extension
-				logger.debug('FileName = %s' % FileName)
+		if not os.path.isfile(pFile):
+			# file bestaat nog niet → direct opslaan
+			logger.debug('Saving file %s' % pFile)
+			if SaveAttachment(pFile, pAtt, pMsg.date, True):
+				pStr += f'Attachment {att_name} is saved as {pFile}\n'
+				_log_saved_file(pMsg, sender_name, sender_email, pFoldername, att_name, pFile, pAtt.size, pRemoveLog)
 			else:
-				FileName = pFile + '_' + str(pIteratie)
-				logger.debug('FileName = %s' % FileName)
-			
-			pFile = os.path.join(HeadTail[0], FileName)
-			logger.debug('Check : Iteratie %d: Filename changed to %s, check again' % (pIteratie, pFile))
-			logger.debug('')
-			pStr, pSuccess = Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog, pIteratie, pSuccess)
-		
-		else:
-			logger.info('%s is not saved, because it already existed' % pAtt.filename)
-			pStr += '<<Attachment %s is not saved, because it already existed>>\r\n' % pAtt.filename
-			try:
-				with open(pRemoveLog, 'a') as f:
-					FirstLine = True
-					logger.debug ('Msg.UID = %s' % pMsg.uid)
-					logger.debug ('FirstLine = True')
-
-					for recipient in pMsg.to:
-						recipient_name, recipient_email = email.utils.parseaddr(recipient)
-						logger.debug('Handling mail from %s' % recipient_email)
-						if FirstLine:
-							logger.debug ('Msg.UID = %s, first line' % pMsg.uid)
-							logger.debug ('FirstLine = False')
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (pMsg.uid, sender_name, sender_email, recipient_name, recipient_email, pMsg.subject.replace('\r\n',''), pMsg.date.strftime("%d-%m-%Y %H:%M:%S"), pFoldername, pAtt.filename.replace('\r\n',''), '' , str(pAtt.size / 1e3),'Already existed'))		
-							FirstLine = False
-						else:
-							logger.debug ('Msg.UID = %s, not first line' % pMsg.uid)
-							f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % ('', '', '', recipient_name, recipient_email, '', '', '', '', '', '', 'Already existed'))		
-					f.close()
-			
-			except Exception as Ex:
-				logger.exception ('Exception during logging the saved file, exception: {}'.format(Ex))
 				pSuccess = False
-			
-	return pStr, pSuccess
 
-	
+		else:
+			# file bestaat al → gebruik temp-bestand voor vergelijking
+			if not SaveAttachment(pTempFile, pAtt, pMsg.date, False):
+				pSuccess = False
+			else:
+				try:
+					if filecmp.cmp(pFile, pTempFile, shallow=False):
+						# bestanden zijn identiek
+						os.remove(pTempFile)
+						logger.info(f"Check: {att_name} already exists and is identical ({pFile})")
+						pStr += f"Attachment {att_name} already existed at {pFile}, identical not overwritten\n"
+					else:
+						# bestanden verschillen → zoek nieuwe naam
+						base, ext = os.path.splitext(pFile)
+						counter = 1
+						newFile = f"{base}_{counter}{ext}"
+						while os.path.isfile(newFile):
+							counter += 1
+							newFile = f"{base}_{counter}{ext}"
+
+						os.rename(pTempFile, newFile)
+						logger.info(f"Check: {att_name} already existed, different content saved as {newFile}")
+						pStr += f"Attachment {att_name} was different, saved as {newFile}\n"
+						_log_saved_file(pMsg, sender_name, sender_email, pFoldername, att_name, newFile, pAtt.size, pRemoveLog)
+				except Exception as ex:
+					logger.exception(f'Comparison failed for {pFile} vs {pTempFile}: {ex}')
+					pSuccess = False
+
+	except FileNotFoundError:
+		logger.exception(f'Attachment file not found during Check(): {pTempFile}')
+	except Exception as ex:
+		logger.exception(f'Unhandled exception in Check(): {ex}')
+	finally:
+		return pStr, pSuccess
+
+
+def _log_saved_file(pMsg, sender_name, sender_email, pFoldername, att_name, pFile, size, pRemoveLog):
+
+	"""Hulpje: schrijft de logregel(s) voor opgeslagen bijlage"""
+	try:
+		with open(pRemoveLog, 'a') as f:
+			FirstLine = True
+			for recipient in pMsg.to:
+				recipient_name, recipient_email = email.utils.parseaddr(recipient)
+				if FirstLine:
+					f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (
+						pMsg.uid,
+						sender_name,
+						sender_email,
+						recipient_name,
+						recipient_email,
+						pMsg.subject.replace('\r\n',''),
+						pMsg.date.strftime("%d-%m-%Y %H:%M:%S"),
+						pFoldername,
+						att_name.replace('\r\n',''),
+						pFile.replace('\r\n',''),
+						str(size / 1e3),
+						''
+					))		
+					FirstLine = False
+				else:
+					f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (
+						'', '', '', recipient_name, recipient_email, '', '', '', '', '', '', ''
+					))
+	except Exception as ex:
+		logger.exception(f'Exception during logging the saved file, exception: {ex}')
+
+
+def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) -> None:
+	"""
+	Verplaatst het originele bericht naar 'Save' en zet in dezelfde map een nieuw bericht zonder bijlagen terug.
+	- Subject blijft identiek (thread consistent).
+	- Behoudt Message-ID, In-Reply-To, References, Date, Reply-To, From/To/Cc/Bcc.
+	- Verwijdert alle attachments, incl. inline images/parts.
+	- Zet een melding bovenaan (lichtgele box in HTML, platte tekst in fallback).
+	"""
+	try:
+		# 1) Origineel ophalen/parsen
+		it = pMailbox.fetch(criteria=f'UID {pMsg.uid}', mark_seen=False, bulk=True)
+		try:
+			msg = next(it)
+		except StopIteration:
+			raise RuntimeError(f"StripMessage: geen bericht gevonden voor UID {pMsg.uid}")
+
+		raw_bytes = getattr(msg, 'raw_email', None) or msg.obj.as_bytes()
+		parsed = BytesParser(policy=policy.default).parsebytes(raw_bytes)
+
+		# 2) Tekst/HTML verzamelen, attachments strippen
+		attachment_removed = False
+		text_parts, html_parts = [], []
+
+		if parsed.is_multipart():
+			logger.debug('Message is multi-part')
+			for part in parsed.walk():
+				ctype = part.get_content_type()
+				cdisp = part.get_content_disposition()
+				filename = part.get_filename()
+				logger.debug(f'Type = {ctype}, content_disposition = {cdisp}, filename = {filename}')
+
+				# Beschouw alles met disposition=attachment/inline of images als bijlage
+				is_attachment_like = (
+					(cdisp in ('attachment', 'inline')) or
+					ctype.startswith('image/')
+				)
+				if is_attachment_like:
+					attachment_removed = True
+					continue
+
+				if ctype == 'text/plain' and cdisp is None:
+					text_parts.append(part.get_content())
+				elif ctype == 'text/html' and cdisp is None:
+					html_parts.append(part.get_content())
+		else:
+			logger.debug('Message is geen multi-part')
+			if parsed.get_content_type().startswith("text/"):
+				if parsed.get_content_type() == "text/plain":
+					text_parts.append(parsed.get_content())
+				elif parsed.get_content_type() == "text/html":
+					html_parts.append(parsed.get_content())
+			else:
+				attachment_removed = True
+
+		# 3) Meldingskop
+		header_text = (pString or "").strip()
+		add_notice = bool(attachment_removed and header_text)
+
+		# Voor HTML notice
+		html_notice = ""
+		if add_notice:
+			lines = header_text.splitlines()
+			html_list = "".join(f"<li>{_html.escape(line)}</li>" for line in lines if line.strip())
+			html_notice = (
+				"<div style='border:1px solid #aaa; background:#ffffe0; "
+				"padding:8px; margin-bottom:10px; font-family:Arial,sans-serif;'>"
+				"<strong>This message contained the following attachments that have been stripped out:</strong><ul>"
+				f"{html_list}</ul></div>"
+			)
+
+		# Voor plain notice (fallback only)
+		plain_notice = ""
+		if add_notice:
+			plain_notice = (
+				"\n*** This message contained followed attachments that have been stripped out: ***\n"
+				f"{header_text}\n"
+				+ "=" * 60 + "\n\n"
+			)
+
+		# 4) Nieuw bericht opbouwen
+		new_msg = EmailMessage()
+		for h in ("Subject", "From", "To", "Cc", "Bcc", "Reply-To",
+				  "Message-ID", "In-Reply-To", "References"):
+			if h in parsed:
+				new_msg[h] = parsed[h]
+
+		# Date
+		append_date = None
+		if "Date" in parsed:
+			try:
+				from email.utils import parsedate_to_datetime
+				append_date = parsedate_to_datetime(parsed["Date"])
+				new_msg["Date"] = parsed["Date"]
+			except Exception:
+				pass
+		if append_date is None:
+			from datetime import datetime, timezone
+			append_date = datetime.now(timezone.utc)
+
+		# 5) Content plaatsen: HTML heeft voorrang
+		html_body = "\n".join(html_parts).strip()
+		plain_body = "\n".join(text_parts).strip()
+
+		if html_body:
+			# HTML aanwezig → melding + originele HTML
+			new_msg.set_content((html_notice + html_body) if add_notice else html_body, subtype="html")
+			logger.debug('Writing html content to new message (HTML priority)')
+		elif plain_body:
+			# Geen HTML → plain fallback
+			new_msg.set_content((plain_notice + plain_body) if add_notice else plain_body)
+			logger.debug('Writing plain content to new message (fallback)')
+		else:
+			# Helemaal geen body → alleen melding opnemen
+			if add_notice:
+				new_msg.set_content(plain_notice)
+			else:
+				new_msg.set_content("")
+
+		# 6) Origineel verplaatsen en nieuwe append
+		pMailbox.move(pMsg.uid, "Save")
+		logger.debug("Original message moved to Save")
+
+		pMailbox.append(
+			new_msg.as_bytes(),
+			pFolder,
+			append_date,
+			('\\Seen',)
+		)
+		logger.info(f"Stripped message re-appended in folder '{pFolder}' (UID {pMsg.uid}).")
+
+	except Exception as ex:
+		logger.exception(f"Error in StripMessage for UID {pMsg.uid}: {ex}")
+
+
 # ************ Init program ********************************
 # *                                                        *
 # * Date: 16-07-2023                                       *
@@ -464,7 +703,7 @@ try:
 			for f in folder_list:
 				foldername = str(f).split('FolderInfo(name=')[1].split(',')[0]
 				foldername = foldername.replace("'", "")
-				logger.debug('Foldername = %s' % foldername)
+				logger.debug('----------- Foldername = %s' % foldername)
 				if foldername.find('[Gmail]') == -1 and foldername != 'INBOX':
 					mailbox.folder.set(foldername)
 					logger.debug ('Fetch messages from folder %s' % foldername)
@@ -503,25 +742,37 @@ try:
 								thread_msgs_raw = get_messages_by_thread_id(thread_id, imap_conn)
 								msgs_to_process = []
 
-								for uid_str, raw_msg in thread_msgs_raw:
-									try:
-										msg_obj = MailMessage.from_email_message(raw_msg)
-										msgs_to_process.append(msg_obj)
-									except Exception as ex:
-										logger.warning(f'Error converting raw email to MailMessage for UID {uid_str}: {ex}')
+								if thread_id:
+									logger.debug(f'Fetching all messages for thread ID {thread_id}')
+									thread_msgs_raw = get_messages_by_thread_id(thread_id, imap_conn)
+
+									for uid_str, raw_msg, raw_bytes in thread_msgs_raw:
+										try:
+											# msg_obj = MailMessage.from_email_message(raw_msg)
+											# msgs_to_process.append(msg_obj)
+											msg_obj = to_mailmessage(uid_str, raw_msg, raw_bytes)
+											msgs_to_process.append(msg_obj)
+										except Exception as ex:
+											logger.warning(f'Error converting raw email to MailMessage for UID {uid_str}: {ex}')
+
+									logger.debug(f"Thread {thread_id}: {len(msgs_to_process)} messages to process")
+								else:
+									# fallback: verwerk alleen de oorspronkelijke mail
+									msgs_to_process = [msg]
+									logger.debug(f"No thread ID found for UID {msg.uid}, processing only this message")
 
 							for thread_msg in msgs_to_process:
 								AttachmentFound = False
 								logger.debug('UID = ' + thread_msg.uid + ', Subject = ' + thread_msg.subject + ', Date = ' + str(thread_msg.date) + ', Size =  {:.2f} MB'.format(thread_msg.size_rfc822 / 1e6))
 
-								Str = "<<This message contained followed attachments that have been stripped out:>>\r\n"
+								Str = ""
 								AttachmentNr = 0
 								for att in thread_msg.attachments:
 
 									AttachmentNr += 1
 									if att.filename != '':
 										AttachmentFound = True
-										Str += "<<Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + thread_msg.date.strftime("%d-%m-%Y %H:%M:%S") + ">>\r\n"
+										Str += "Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + thread_msg.date.strftime("%d-%m-%Y %H:%M:%S") + "\n"
 										logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (thread_msg.uid, AttachmentNr, att.filename))
 
 										FilePathAttachment = os.path.join(SaveLocation, foldername, att.filename)
@@ -535,105 +786,27 @@ try:
 										TempFile = os.path.join('.', 'temp.txt')
 										SaveAttachment(TempFile, att, thread_msg.date, False)
 
-										Str, AttachmentFound = Check(FilePathAttachment, TempFile, thread_msg, mailbox, att, Str, foldername, RemoveLog)
+										Str, Success = Check(FilePathAttachment, TempFile, thread_msg, mailbox, att, Str, foldername, RemoveLog)
 
-										try: 
-											logger.debug('Deleting %s' % TempFile)
-											os.remove(TempFile)
-										except FileNotFoundError:
-											logger.exception ('Trying to delete %s, but file was not found')
-										except Exception as ex:
-											logger.exception('Unhandled exception occurred while deleting temporary file, Caught exception {}'.format(ex))
-										else:
-											logger.debug('%s successfully deleted' % TempFile)
+										if os.path.exists(TempFile):
+											try: 
+												logger.debug(f'Deleting {TempFile}')
+												os.remove(TempFile)
+											except FileNotFoundError:
+												logger.exception (f'Trying to delete {TempFile}, but file was not found')
+											except Exception as ex:
+												logger.exception(f'Unhandled exception occurred while deleting temporary file {TempFile}, Caught exception {ex}')
+											else:
+												logger.debug(f'{TempFile} successfully deleted')
 
-								if AttachmentFound:
+								if AttachmentFound or foldername.lower() in ("sent", "[gmail]/sent mail", "verstuurd","[gmail]/verzonden berichten"):
+									logger.debug(f"Calling StripMessage for UID {thread_msg.uid} in folder {foldername}")
 									StripMessage(thread_msg, mailbox, foldername, Str)
+									logger.debug(f"Finished StripMessage for UID {thread_msg.uid}")
 								else:
 									logger.debug('No attachment found in message with UID %s, or failed to save attachment. Leaving message as it was' % thread_msg.uid)
 
 					imap_conn.logout()
-
-
-
-
-		# #############################################
-		# # Do something                              #
-		# #############################################
-
-		# with imap_tools.MailBox(mailserver).login(user, password) as mailbox:
-			# logger.debug('Getting folderlist')
-			# folder_list = mailbox.folder.list()
-
-			# for f in mailbox.folder.list():
-				# foldername = str(f).split('FolderInfo(name=')[1].split(',')[0]
-				# foldername = foldername.replace("'", "")
-				# logger.debug('Foldername = %s' % foldername)
-				# if foldername.find('[Gmail]') == -1 and foldername != 'INBOX':
-					# mailbox.folder.set(foldername)
-					# logger.debug ('Fetch messages from folder %s' % foldername)
-					
-					# TryToFetch = True
-					# FetchNr = 0
-
-					# while TryToFetch:
-						# TryToFetch = False
-						# FetchNr += 1
-						# logger.debug('FetchNr = %d' % FetchNr)
-						
-						# # Due to possible errors at server side, the number of messages within the fetch is limited to 1. 
-						# # All messages are read through the while construction though
-						# msgs = mailbox.fetch(imap_tools.A(seen = False), limit=1) 
-						# for msg in msgs:
-							# TryToFetch      = True
-							# AttachmentFound = False
-
-							# logger.debug('UID = ' + msg.uid + ', Subject = ' + msg.subject + ', Date = ' + str(msg.date) + ', Size =  {:.2f} MB'.format(msg.size_rfc822 / 1e6))
-
-							# Str = "<<This message contained followed attachments that have been stripped out:>>\r\n"
-							# AttachmentNr = 0
-							# for att in msg.attachments:
-			
-								# AttachmentNr += 1
-								# if att.filename != '':
-									# AttachmentFound = True
-									# Str += "<<Attachment " + str(AttachmentNr) + "; Filename " + att.filename + "; Size: " + str(att.size / 1e3) + " kB; Date: " + msg.date.strftime("%d-%m-%Y %H:%M:%S") + ">>\r\n"
-									# logger.debug('MessageID %s, AttachmentNr %d, Filename = %s' % (msg.uid, AttachmentNr, att.filename))
-									# Attempts = 0
-									
-									# FilePathAttachment = os.path.join(SaveLocation, foldername, att.filename)
-									
-									# if CreatePath(os.path.join(SaveLocation, foldername)):
-										# logger.debug('Storing attachments to %s' % FilePathAttachment)
-									# else: 
-										# logger.warning('Error creating path to %s, storing attachments to current folder' % FilePathAttachment)
-										# FilePathAttachment = os.path.join('.', att.filename)
-									
-									# # To be able to compare later, save it with a temporary name first
-									# TempFile = os.path.join('.', 'temp.txt')
-									# SaveAttachment(TempFile, att, msg.date, False)
-									
-									# Str, AttachmentFound = Check(FilePathAttachment, TempFile, msg, mailbox, att, Str, foldername, RemoveLog)
-									
-									# try: 
-										# logger.debug('Deleting %s' % TempFile)
-										# os.remove(TempFile)
-										
-									# except FileNotFoundError:
-										# logger.exception ('Trying to delete %s, but file was not found')
-										
-									# except Exception as ex:
-										# logger.exception('Unhandled exception occurred while deleting temporary file, Caught exception {}'.format(ex))
-										
-									# else:
-										# logger.debug('%s successfully deleted' % TempFile)
-
-							
-							# if AttachmentFound:
-								# StripMessage(msg, mailbox, foldername, Str)
-							# else:
-								# logger.debug('No attachment found in message with UID %s, or failed to save attachment. Leaving message as it was' % msg.uid)
-
 
 
 		#############################################
