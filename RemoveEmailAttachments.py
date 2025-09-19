@@ -10,7 +10,6 @@ import imaplib
 from email import message_from_bytes, utils # as email_utils
 from email.parser import BytesParser
 from email.message import EmailMessage, Message
-# from imap_tools.message import MailMessage
 import re
 from dataclasses import dataclass
 from typing import List
@@ -18,14 +17,21 @@ from email.utils import parsedate_to_datetime, getaddresses, formataddr
 from email import policy
 import html
 import html as _html
-
+import mimetypes
+from typing import List
 import filecmp
+from email.header import decode_header
 
 @dataclass
 class SimpleAttachment:
-	filename: str
-	payload: bytes
-	size: int
+	def __init__(self, filename: str, payload: bytes, size: int):
+		self.filename = filename
+		self.payload = payload
+		self.size = size
+# class SimpleAttachment:
+	# filename: str
+	# payload: bytes
+	# size: int
 
 @dataclass
 class SimpleMailMessage:
@@ -40,7 +46,17 @@ class SimpleMailMessage:
 	raw_bytes: bytes
 
 
-def to_mailmessage(uid: str, msg: Message, raw_bytes: bytes) -> SimpleMailMessage:
+def decode_mime_header(header_value):
+	"""Decodeert MIME-gecodeerde headers zoals =?UTF-8?...?="""
+	decoded_parts = decode_header(header_value)
+	return ''.join([
+		part.decode(encoding or 'utf-8') if isinstance(part, bytes) else part
+		for part, encoding in decoded_parts
+	])
+
+
+def to_mailmessage(uid: str, msg: Message, raw_bytes: bytes,
+				   flags: List[str] = None, logger=None) -> SimpleMailMessage:
 	subject = msg.get("Subject", "") or ""
 	date = parsedate_to_datetime(msg.get("Date")) if msg.get("Date") else None
 	from_ = msg.get("From", "") or ""
@@ -55,29 +71,90 @@ def to_mailmessage(uid: str, msg: Message, raw_bytes: bytes) -> SimpleMailMessag
 	attachments: List[SimpleAttachment] = []
 	size_rfc822 = len(raw_bytes) if raw_bytes else 0
 
+	# 1) Normale attachments en plain text verzamelen
 	if msg.is_multipart():
 		for part in msg.walk():
 			cdisp = str(part.get_content_disposition() or "")
 			ctype = part.get_content_type()
+			fname = part.get_filename()
 
-			if cdisp == "attachment":
+			# Brede detectie: ook inline-afbeeldingen en parts met filename meenemen
+			# Gmail markeert deze als bijlage (\HasAttachment) maar gebruikt inline disposition.
+			is_attachment_like = (
+				fname                                  # elke part met bestandsnaam
+				or cdisp in ("attachment", "inline")   # expliciete bijlage of inline
+				or ctype.startswith("image/")          # images zonder filename/disposition
+			)
+
+			if is_attachment_like:
 				data = part.get_payload(decode=True) or b""
+				filename = fname or f"inline-{ctype.split('/')[-1]}"
 				attachments.append(SimpleAttachment(
-					filename=part.get_filename() or "",
+					filename=filename,
 					payload=data,
 					size=len(data),
 				))
+				if logger:
+					logger.debug(f"UID {uid}: Attachment-achtig part -> {filename} ({ctype})")
+
 			elif ctype == "text/plain" and not cdisp:
+				# Plain text zonder disposition → toevoegen aan tekst
 				try:
 					text += part.get_content()
 				except Exception:
 					text += (part.get_payload(decode=True) or b"").decode(errors="replace")
 	else:
+		# Niet-multipart: alleen tekst
 		if msg.get_content_type() == "text/plain":
 			try:
 				text = msg.get_content()
 			except Exception:
 				text = (msg.get_payload(decode=True) or b"").decode(errors="replace")
+
+	# 2) Fallback: Outlook/Exchange header X-MS-Has-Attach
+	if not attachments and msg.get('X-MS-Has-Attach', '').lower() == 'yes':
+		mime = msg.get_content_type() or "application/octet-stream"
+		filename = None
+
+		if msg.is_multipart():
+			for part in msg.walk():
+				ctype = part.get_content_type()
+				cdisp = part.get_content_disposition()
+				fname = part.get_filename()
+				if fname:
+					filename, mime = fname, ctype
+					break
+				elif ctype == "application/ms-tnef":
+					filename, mime = "winmail.dat", ctype
+					break
+				elif ctype.startswith("image/") or ctype in ("application/pdf", "message/rfc822"):
+					mime = ctype
+					break
+
+		if not filename:
+			if mime == "application/ms-tnef":
+				filename = "winmail.dat"
+			else:
+				ext = mimetypes.guess_extension(mime) or ".bin"
+				filename = f"Outlook-embedded{ext}"
+
+		attachments.append(SimpleAttachment(filename=filename, payload=b"", size=0))
+		if logger:
+			logger.debug(
+				f"UID {uid}: Fallback -> X-MS-Has-Attach aanwezig, virtuele attachment: {filename} ({mime})"
+			)
+
+	# 3) Fallback: Gmail IMAP flag \HasAttachment
+	if not attachments and flags and '\\HasAttachment' in flags:
+		mime = msg.get_content_type() or "application/octet-stream"
+		ext = mimetypes.guess_extension(mime) or ".bin"
+		filename = f"Gmail-embedded{ext}"
+
+		attachments.append(SimpleAttachment(filename=filename, payload=b"", size=0))
+		if logger:
+			logger.debug(
+				f"UID {uid}: Fallback -> Gmail flag \\HasAttachment aanwezig, virtuele attachment: {filename} ({mime})"
+			)
 
 	return SimpleMailMessage(
 		uid=uid,
@@ -214,7 +291,9 @@ def SaveAttachment(pFilePath, pAtt, pDate, pNotify):
 def Check(pFile, pTempFile, pMsg, pMailbox, pAtt, pStr, pFoldername, pRemoveLog, pIteratie = 0, pSuccess = True):
 
 	try:
-		sender_name, sender_email = email.utils.parseaddr(pMsg.from_)
+		raw_sender_name, sender_email = email.utils.parseaddr(pMsg.from_)
+		sender_name = decode_mime_header(raw_sender_name)
+
 		logger.debug('Check : Iteratie %d' % pIteratie)
 
 		# Fallback voor lege bestandsnaam (voorkomt <<>> in de melding)
@@ -272,7 +351,9 @@ def _log_saved_file(pMsg, sender_name, sender_email, pFoldername, att_name, pFil
 		with open(pRemoveLog, 'a') as f:
 			FirstLine = True
 			for recipient in pMsg.to:
-				recipient_name, recipient_email = email.utils.parseaddr(recipient)
+				raw_recipient_name, recipient_email = email.utils.parseaddr(recipient)
+				recipient_name = decode_mime_header(raw_recipient_name)
+
 				if FirstLine:
 					f.write('%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;%s;kB;%s\r' % (
 						pMsg.uid,
@@ -304,6 +385,7 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 	- Behoudt Message-ID, In-Reply-To, References, Date, Reply-To, From/To/Cc/Bcc.
 	- Verwijdert alle attachments, incl. inline images/parts.
 	- Zet een melding bovenaan (lichtgele box in HTML, platte tekst in fallback).
+	- Verwijdert X-MS-Has-Attach header en Gmail-flag \HasAttachment uit de nieuwe mail.
 	"""
 	try:
 		# 1) Origineel ophalen/parsen
@@ -323,24 +405,54 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 		if parsed.is_multipart():
 			logger.debug('Message is multi-part')
 			for part in parsed.walk():
+				logger.debug(
+					f"MIME part: type={part.get_content_type()}, "
+					f"disp={part.get_content_disposition()}, "
+					f"filename={part.get_filename()}"
+				)
+
 				ctype = part.get_content_type()
 				cdisp = part.get_content_disposition()
+				raw_cdisp = part.get('Content-Disposition')
 				filename = part.get_filename()
-				logger.debug(f'Type = {ctype}, content_disposition = {cdisp}, filename = {filename}')
 
-				# Beschouw alles met disposition=attachment/inline of images als bijlage
-				is_attachment_like = (
-					(cdisp in ('attachment', 'inline')) or
-					ctype.startswith('image/')
+				# Sommige clients zetten de naam in Content-Type als 'name=' parameter
+				if not filename:
+					try:
+						fn = part.get_param('name')
+						if fn:
+							filename = fn
+					except Exception:
+						pass
+
+				logger.debug(
+					f"Type = {ctype}, content_disposition = {cdisp}, raw_disp={raw_cdisp}, filename = {filename}"
 				)
+
+				# Uitgebreide check: filename, disposition, images, ingesloten berichten,
+				# raw header met filename, ingesloten berichten of winmail.dat
+				is_attachment_like = False
+				if filename \
+				   or (cdisp in ('attachment', 'inline')) \
+				   or ctype.startswith('image/') \
+				   or ctype == 'message/rfc822' \
+				   or (raw_cdisp and 'filename=' in raw_cdisp.lower()) \
+				   or ctype == 'application/ms-tnef':
+					is_attachment_like = True
+
 				if is_attachment_like:
 					attachment_removed = True
 					continue
 
-				if ctype == 'text/plain' and cdisp is None:
+				if ctype == "text/plain" and cdisp is None:
 					text_parts.append(part.get_content())
-				elif ctype == 'text/html' and cdisp is None:
+				elif ctype == "text/html" and cdisp is None:
 					html_parts.append(part.get_content())
+
+			# 2b) Fallback: Outlook/Gmail header
+			if not attachment_removed and parsed.get('X-MS-Has-Attach', '').lower() == 'yes':
+				logger.debug("Fallback: X-MS-Has-Attach header aanwezig, markeer als attachment_removed")
+				attachment_removed = True
 		else:
 			logger.debug('Message is geen multi-part')
 			if parsed.get_content_type().startswith("text/"):
@@ -351,7 +463,7 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 			else:
 				attachment_removed = True
 
-		# 3) Meldingskop
+		# 3) Meldingskop voorbereiden
 		header_text = (pString or "").strip()
 		add_notice = bool(attachment_removed and header_text)
 
@@ -371,12 +483,15 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 		plain_notice = ""
 		if add_notice:
 			plain_notice = (
-				"\n*** This message contained followed attachments that have been stripped out: ***\n"
+				"\n*** This message contained the following attachments that have been stripped out: ***\n"
 				f"{header_text}\n"
 				+ "=" * 60 + "\n\n"
 			)
 
-		# 4) Nieuw bericht opbouwen
+		# 4) Nieuw bericht opbouwen met headers
+		logger.debug(f"html_parts collected: {html_parts}")
+		logger.debug(f"text_parts collected: {text_parts}")
+
 		new_msg = EmailMessage()
 		for h in ("Subject", "From", "To", "Cc", "Bcc", "Reply-To",
 				  "Message-ID", "In-Reply-To", "References"):
@@ -396,9 +511,17 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 			from datetime import datetime, timezone
 			append_date = datetime.now(timezone.utc)
 
-		# 5) Content plaatsen: HTML heeft voorrang
+		# 5) Body plaatsen: HTML heeft voorrang
 		html_body = "\n".join(html_parts).strip()
 		plain_body = "\n".join(text_parts).strip()
+
+		# Verwijder <img>-tags die naar een cid: verwijzen
+		html_body = re.sub(
+			r'<img\b[^>]*src=["\']cid:[^"\']*["\'][^>]*>',
+			'',  # verwijder de hele img-tag
+			html_body,
+			flags=re.IGNORECASE
+		)
 
 		if html_body:
 			# HTML aanwezig → melding + originele HTML
@@ -415,17 +538,38 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 			else:
 				new_msg.set_content("")
 
-		# 6) Origineel verplaatsen en nieuwe append
+		# 6) Cleanup headers: X-MS-Has-Attach verwijderen
+		if 'X-MS-Has-Attach' in new_msg:
+			del new_msg['X-MS-Has-Attach']
+			logger.debug(f"UID {pMsg.uid}: Header X-MS-Has-Attach verwijderd uit nieuw bericht")
+
+		# 7) Origineel bericht naar Save verplaatsen
 		pMailbox.move(pMsg.uid, "Save")
 		logger.debug("Original message moved to Save")
 
+		# 8) Nieuwe mail append’en
 		pMailbox.append(
 			new_msg.as_bytes(),
 			pFolder,
 			append_date,
 			('\\Seen',)
 		)
-		logger.info(f"Stripped message re-appended in folder '{pFolder}' (UID {pMsg.uid}).")
+
+		# 9) Nieuwe UID achterhalen
+		new_uid = None
+		try:
+			typ, data = pMailbox.client.uid('search', None, 'ALL')
+			if typ == 'OK' and data and len(data) > 0:
+				all_uids = data[0].split()
+				new_uid = all_uids[-1].decode()
+				logger.info(f"Stripped message re-appended in folder '{pFolder}' (UID {new_uid}).")
+			else:
+				logger.info(f"Stripped message re-appended in folder '{pFolder}', UID onbekend.")
+		except Exception as ex:
+			logger.warning(f"Kon nieuwe UID niet bepalen: {ex}")
+
+		# 10) Klaar
+		logger.debug(f"Finished StripMessage for UID {pMsg.uid}")
 
 	except Exception as ex:
 		logger.exception(f"Error in StripMessage for UID {pMsg.uid}: {ex}")
@@ -748,9 +892,19 @@ try:
 
 									for uid_str, raw_msg, raw_bytes in thread_msgs_raw:
 										try:
+											# Haal flags op
+											typ, data = imap_conn.uid('fetch', uid_str, '(FLAGS)')
+											flags = []
+											if typ == 'OK' and data and len(data) > 0:
+												flags_part = data[0].decode()
+												start = flags_part.find("(FLAGS") + 6
+												end = flags_part.find(")", start)
+												flags_str = flags_part[start:end].strip()
+												flags = flags_str.split() if flags_str else []
+
 											# msg_obj = MailMessage.from_email_message(raw_msg)
 											# msgs_to_process.append(msg_obj)
-											msg_obj = to_mailmessage(uid_str, raw_msg, raw_bytes)
+											msg_obj = to_mailmessage(uid_str, raw_msg, raw_bytes, flags=flags, logger=logger)
 											msgs_to_process.append(msg_obj)
 										except Exception as ex:
 											logger.warning(f'Error converting raw email to MailMessage for UID {uid_str}: {ex}')
