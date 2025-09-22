@@ -1,26 +1,26 @@
 import sys
 import os
-from datetime import datetime, timedelta, date, time
+from datetime import datetime, timedelta
 import time
 import json
 from inspect import getsourcefile
 from pathlib import Path
 import platform
 import imaplib
-from email import message_from_bytes, utils # as email_utils
+import re
+from typing import List
+import imap_tools
+import email
+from email import policy
+from email import message_from_bytes, utils 
+from email.utils import parsedate_to_datetime, getaddresses, formataddr
+from email.header import decode_header
 from email.parser import BytesParser
 from email.message import EmailMessage, Message
-import re
-from dataclasses import dataclass
-from typing import List
-from email.utils import parsedate_to_datetime, getaddresses, formataddr
-from email import policy
-import html
 import html as _html
 import mimetypes
-from typing import List
-import filecmp
-from email.header import decode_header
+
+from dataclasses import dataclass
 
 @dataclass
 class SimpleAttachment:
@@ -28,10 +28,6 @@ class SimpleAttachment:
 		self.filename = filename
 		self.payload = payload
 		self.size = size
-# class SimpleAttachment:
-	# filename: str
-	# payload: bytes
-	# size: int
 
 @dataclass
 class SimpleMailMessage:
@@ -46,8 +42,29 @@ class SimpleMailMessage:
 	raw_bytes: bytes
 
 
+def _inline_placeholder(match, inline_map):
+	"""Genereer een HTML-placeholder voor een inline attachment."""
+	tag = match.group(0)
+	cid_match = re.search(r'cid:([^"\']+)', tag, re.IGNORECASE)
+	cid = cid_match.group(1) if cid_match else None
+	safe_name = inline_map.get(cid, f"inline-{cid or 'unknown'}")
+	return (
+		"<div style='border:1px solid #aaa; background:#ffffe0; "
+		"padding:4px; margin:4px 0; font-size:smaller; font-family:Arial,sans-serif;'>"
+		f"Inline attachment stripped → saved as {safe_name}"
+		"</div>"
+	)
+
+
+def _inline_placeholder_text(match, inline_map):
+	"""Genereer een plain-text placeholder voor een inline attachment."""
+	cid = match.group(1)
+	safe_name = inline_map.get(cid, f"inline-{cid or 'unknown'}")
+	return f"[Inline attachment stripped → saved as {safe_name}]"
+
+
 def decode_mime_header(header_value):
-	"""Decodeert MIME-gecodeerde headers zoals =?UTF-8?...?="""
+	"""Decodes MIME-coded headers like =?UTF-8?...?="""
 	decoded_parts = decode_header(header_value)
 	return ''.join([
 		part.decode(encoding or 'utf-8') if isinstance(part, bytes) else part
@@ -55,13 +72,12 @@ def decode_mime_header(header_value):
 	])
 
 
-def to_mailmessage(uid: str, msg: Message, raw_bytes: bytes,
-				   flags: List[str] = None, logger=None) -> SimpleMailMessage:
+def to_mailmessage(uid: str, msg: Message, raw_bytes: bytes, flags: List[str] = None, logger=None) -> SimpleMailMessage:
 	subject = msg.get("Subject", "") or ""
 	date = parsedate_to_datetime(msg.get("Date")) if msg.get("Date") else None
 	from_ = msg.get("From", "") or ""
 
-	# 'To' als lijst van ontvangers
+	# 'To' as list of recipients
 	to_list: List[str] = []
 	for hdr in msg.get_all("To", []):
 		for name, addr in getaddresses([hdr]):
@@ -272,7 +288,6 @@ def SaveAttachment(pFilePath, pAtt, pDate, pNotify):
 	try:
 		with open(pFilePath, 'wb') as f:
 			f.write(pAtt.payload)
-			f.close()
 		os.utime(pFilePath, (datetime.timestamp(pDate), datetime.timestamp(pDate)))
 	
 	except Exception as Ex:
@@ -386,6 +401,7 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 	- Verwijdert alle attachments, incl. inline images/parts.
 	- Zet een melding bovenaan (lichtgele box in HTML, platte tekst in fallback).
 	- Verwijdert X-MS-Has-Attach header en Gmail-flag \HasAttachment uit de nieuwe mail.
+	- Plaatst op de plaats van inline attachments een placeholder met de bestandsnaam waaronder deze is opgeslagen.
 	"""
 	try:
 		# 1) Origineel ophalen/parsen
@@ -401,6 +417,9 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 		# 2) Tekst/HTML verzamelen, attachments strippen
 		attachment_removed = False
 		text_parts, html_parts = [], []
+
+		# We verzamelen attachment-like parts in een lijst (met content-id + orig filename)
+		attachments_info = []
 
 		if parsed.is_multipart():
 			logger.debug('Message is multi-part')
@@ -442,6 +461,19 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 
 				if is_attachment_like:
 					attachment_removed = True
+
+					# Sla info op (we bouwen de mapping pas later, nadat we pString hebben geparsed)
+					content_id = part.get('Content-ID')
+					cid_clean = None
+					if content_id:
+						cid_clean = content_id.strip('<>')
+					attachments_info.append({
+						'cid': cid_clean,
+						'orig_filename': filename or f"inline-{ctype.split('/')[-1]}",
+						'ctype': ctype,
+					})
+
+					# part wordt niet toegevoegd aan body (we strippen 'm)
 					continue
 
 				if ctype == "text/plain" and cdisp is None:
@@ -488,6 +520,59 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 				+ "=" * 60 + "\n\n"
 			)
 
+		# Parse pString (header_text) om per attachment de 'final saved name' te extraheren
+		# (regels van Check(): "is saved as", "already existed at", "was different, saved as", ...)
+		attachment_entries = []  # list van dicts: {'orig': ..., 'final': ...}
+		for line in header_text.splitlines():
+			line = line.strip()
+			if not line:
+				continue
+
+			# indexregel: "Attachment N; Filename <name>; Size: ..."
+			m_idx = re.match(r'^Attachment\s+\d+;\s*Filename\s+(.+?);\s*Size:', line)
+			if m_idx:
+				attachment_entries.append({'orig': m_idx.group(1).strip(), 'final': None})
+				continue
+
+			# "Attachment <name> is saved as <path>"
+			m_saved = re.search(r'is saved as\s+(.+)$', line)
+			if m_saved and attachment_entries:
+				path = m_saved.group(1).strip().rstrip('.,')
+				attachment_entries[-1]['final'] = os.path.basename(path)
+				continue
+
+			# "Attachment <name> already existed at <path>, identical not overwritten"
+			m_exist = re.search(r'already existed at\s+(.+?)(,|$)', line)
+			if m_exist and attachment_entries:
+				path = m_exist.group(1).strip().rstrip('.,')
+				attachment_entries[-1]['final'] = os.path.basename(path)
+				continue
+
+			# "Attachment <name> was different, saved as <path>"
+			m_diff = re.search(r'was different, saved as\s+(.+)$', line)
+			if m_diff and attachment_entries:
+				path = m_diff.group(1).strip().rstrip('.,')
+				attachment_entries[-1]['final'] = os.path.basename(path)
+				continue
+
+		# Als sommige entries geen 'final' bevatten: gebruik orig als fallback
+		for e in attachment_entries:
+			if not e.get('final'):
+				e['final'] = e['orig']
+
+		# Bouw nu inline_map op basis van volgorde: attachments_info (MIME-orde) ↔ attachment_entries (opsla-volgorde)
+		inline_map = {}
+		for idx, info in enumerate(attachments_info):
+			cid = info.get('cid')
+			orig = info.get('orig_filename')
+			final_name = None
+			if idx < len(attachment_entries):
+				final_name = attachment_entries[idx].get('final') or attachment_entries[idx].get('orig') or orig
+			else:
+				final_name = orig
+			if cid:
+				inline_map[cid] = final_name
+
 		# 4) Nieuw bericht opbouwen met headers
 		logger.debug(f"html_parts collected: {html_parts}")
 		logger.debug(f"text_parts collected: {text_parts}")
@@ -515,13 +600,21 @@ def StripMessage(pMsg: SimpleMailMessage, pMailbox, pFolder: str, pString: str) 
 		html_body = "\n".join(html_parts).strip()
 		plain_body = "\n".join(text_parts).strip()
 
-		# Verwijder <img>-tags die naar een cid: verwijzen
+		# Vervang <img src="cid:..."> door placeholder (gebruik inline_map met final naam)
 		html_body = re.sub(
 			r'<img\b[^>]*src=["\']cid:[^"\']*["\'][^>]*>',
-			'',  # verwijder de hele img-tag
+			lambda m: _inline_placeholder(m, inline_map),
 			html_body,
 			flags=re.IGNORECASE
 		)
+
+		# Plain text: cid verwijzingen vervangen door tekstmelding
+		if plain_body:
+			plain_body = re.sub(
+				r'cid:([\w.@-]+)',
+				lambda m: _inline_placeholder_text(m, inline_map),
+				plain_body
+			)
 
 		if html_body:
 			# HTML aanwezig → melding + originele HTML
@@ -676,15 +769,11 @@ logger.info(LogFileInfo)
 # ***********************************************
 
 try:
-	# from MyUtils import jlogDebug
-	# from MyUtils import jprint
 	from MyUtils import CreatePath
 	from MyUtils import GetSysInfo
 	from MyUtils import GetTimeStamp
 	from MyUtils import ZipLogFiles
 	from MyUtils import DeleteFile
-	# from MyAstral import GetSunInfo
-	# from MyAstral import GetMoonInfo
 
 except Exception as Ex: 
 	logger.exception ('Exception during import of MyUtils from ' + parent_dir + ', exception: {}'.format(Ex))
@@ -756,8 +845,6 @@ logger.debug ('End init')
 ########################################
 try:
 	logger.debug('Importing non-standard modules')
-	import email
-	import imap_tools
 	import filecmp
 	
 except: 
@@ -883,7 +970,6 @@ try:
 								msgs_to_process = [msg]
 							else:
 								logger.debug(f'Fetching all messages for thread ID {thread_id}')
-								thread_msgs_raw = get_messages_by_thread_id(thread_id, imap_conn)
 								msgs_to_process = []
 
 								if thread_id:
